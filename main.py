@@ -265,15 +265,15 @@ class PointCloudAudioVisualizer:
         distance_factor = 1 - (self.distances / (self.max_distance + 1e-6))
 
         # Modulate brightness based on volume and distance
-        volume_factor = self.current_volume / 100.0  # Normalize volume
-        brightness_modulation = 1 + (volume_factor * distance_factor * 2)  # Up to 3x brightness at center
+        volume_factor = np.sqrt(self.current_volume / 10.0)  # Normalize and amplify volume
+        brightness_modulation = 1 + (volume_factor * distance_factor * 5)  # Up to 6x brightness at center
         modulated_colors = self.base_colors * brightness_modulation[:, np.newaxis]
 
         # Shift color towards red based on volume and distance
-        red_shift = volume_factor * distance_factor * 0.8  # Red shift intensity
+        red_shift = volume_factor * distance_factor * 2.0  # Red shift intensity
         modulated_colors[:, 0] = np.clip(modulated_colors[:, 0] + red_shift, 0, 1)  # Increase red
-        modulated_colors[:, 1] = np.clip(modulated_colors[:, 1] * (1 - red_shift * 0.5), 0, 1)  # Decrease green
-        modulated_colors[:, 2] = np.clip(modulated_colors[:, 2] * (1 - red_shift * 0.5), 0, 1)  # Decrease blue
+        modulated_colors[:, 1] = np.clip(modulated_colors[:, 1] * (1 - red_shift * 0.7), 0, 1)  # Decrease green
+        modulated_colors[:, 2] = np.clip(modulated_colors[:, 2] * (1 - red_shift * 0.7), 0, 1)  # Decrease blue
 
         self.colors = np.clip(modulated_colors, 0, 1)
 
