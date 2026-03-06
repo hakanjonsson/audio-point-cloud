@@ -118,13 +118,20 @@ class PointCloudAudioVisualizer:
 
         # Combine all point clouds
         self.base_positions = np.vstack(all_positions_list).astype(np.float32)
-        self.colors = np.vstack(all_colors_list)
+        self.base_colors = np.vstack(all_colors_list)
 
-        # Apply brightness adjustment
-        self.colors = np.clip(self.colors * self.brightness, 0, 1)
+        # Apply brightness adjustment to base colors
+        self.base_colors = np.clip(self.base_colors * self.brightness, 0, 1)
+
+        # Current colors start at base
+        self.colors = self.base_colors.copy()
 
         # Current positions start at base
         self.positions = self.base_positions.copy()
+
+        # Calculate distances from center for each particle
+        self.distances = np.linalg.norm(self.base_positions, axis=1)
+        self.max_distance = np.max(self.distances) if len(self.distances) > 0 else 1
 
 
     def audio_callback(self, indata, frames, time_info, status):
@@ -245,14 +252,30 @@ class PointCloudAudioVisualizer:
 
         # Calculate direction vectors from center (base positions)
         directions = self.base_positions.copy()
-        distances = np.linalg.norm(directions, axis=1, keepdims=True)
+        distances_with_keepdims = np.linalg.norm(directions, axis=1, keepdims=True)
 
         # Avoid division by zero for center point
-        distances[distances == 0] = 1
-        unit_directions = directions / distances
+        distances_with_keepdims[distances_with_keepdims == 0] = 1
+        unit_directions = directions / distances_with_keepdims
 
         # Update positions: base + direction * expansion
         positions = self.base_positions + unit_directions * expansion_factor
+
+        # Calculate distance factor for sound sensitivity (closer to center = more sensitive)
+        distance_factor = 1 - (self.distances / (self.max_distance + 1e-6))
+
+        # Modulate brightness based on volume and distance
+        volume_factor = self.current_volume / 100.0  # Normalize volume
+        brightness_modulation = 1 + (volume_factor * distance_factor * 2)  # Up to 3x brightness at center
+        modulated_colors = self.base_colors * brightness_modulation[:, np.newaxis]
+
+        # Shift color towards red based on volume and distance
+        red_shift = volume_factor * distance_factor * 0.8  # Red shift intensity
+        modulated_colors[:, 0] = np.clip(modulated_colors[:, 0] + red_shift, 0, 1)  # Increase red
+        modulated_colors[:, 1] = np.clip(modulated_colors[:, 1] * (1 - red_shift * 0.5), 0, 1)  # Decrease green
+        modulated_colors[:, 2] = np.clip(modulated_colors[:, 2] * (1 - red_shift * 0.5), 0, 1)  # Decrease blue
+
+        self.colors = np.clip(modulated_colors, 0, 1)
 
         # Apply slow rotation around Y axis if rotation_speed > 0
         if self.rotation_speed > 0:
@@ -268,12 +291,13 @@ class PointCloudAudioVisualizer:
         else:
             self.positions = positions
 
-        # Update scatter plot with new positions
+        # Update scatter plot with new positions and colors
         self.scatter._offsets3d = (
             self.positions[:, 0],
             self.positions[:, 1],
             self.positions[:, 2]
         )
+        self.scatter.set_color(self.colors)
 
         # Force canvas redraw
         self.fig.canvas.draw_idle()
