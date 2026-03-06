@@ -1,4 +1,5 @@
 import sys
+import os
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
@@ -8,11 +9,16 @@ import sounddevice as sd
 
 
 class PointCloudAudioVisualizer:
-    def __init__(self, image_path, sensitivity=100):
-        self.image_path = image_path
+    def __init__(self, folder_path, sensitivity=100, jitter=2.0, rotation_speed=0.01, brightness=1.0, sampling_rate=0.01, dark_threshold=0.1):
+        self.folder_path = folder_path
         self.sensitivity = sensitivity
+        self.jitter = jitter
+        self.rotation_speed = rotation_speed
+        self.brightness = brightness
+        self.sampling_rate = sampling_rate
+        self.dark_threshold = dark_threshold
 
-        # Load image and create point cloud
+        # Load images and create point cloud
         self.load_and_create_point_cloud()
 
         # Audio handling
@@ -20,12 +26,35 @@ class PointCloudAudioVisualizer:
         self.audio_stream = None
         self.scatter = None
 
+        # Mouse interaction
+        self.mouse_down = False
+        self.last_mouse_pos = None
+        self.rotation_elev = 20
+        self.rotation_azim = 45
+
         # Setup visualization
         self.setup_visualization()
 
-    def load_and_create_point_cloud(self):
-        """Load image and convert to point cloud"""
-        img = Image.open(self.image_path)
+    def load_images_from_folder(self):
+        """Load all images from folder in alphabetical order"""
+        image_extensions = {'.png', '.jpg', '.jpeg', '.gif', '.bmp', '.tiff', '.tif', '.webp'}
+        image_files = []
+
+        if not os.path.isdir(self.folder_path):
+            raise ValueError(f"Folder not found: {self.folder_path}")
+
+        for filename in sorted(os.listdir(self.folder_path)):
+            if os.path.splitext(filename)[1].lower() in image_extensions:
+                image_files.append(os.path.join(self.folder_path, filename))
+
+        if not image_files:
+            raise ValueError(f"No image files found in: {self.folder_path}")
+
+        return image_files
+
+    def process_image_to_points(self, image_path, z_offset):
+        """Convert single image to point cloud"""
+        img = Image.open(image_path)
         img = img.convert('RGB')
 
         # Rotate image 90 degrees clockwise
@@ -39,7 +68,7 @@ class PointCloudAudioVisualizer:
 
         # Create meshgrid
         xx, yy = np.meshgrid(x_coords, y_coords)
-        zz = np.zeros_like(xx)
+        zz = np.full_like(xx, z_offset, dtype=float)
 
         # Flatten to get all points
         all_positions = np.column_stack([
@@ -49,16 +78,50 @@ class PointCloudAudioVisualizer:
         ])
         all_colors = img_array.reshape(-1, 3) / 255.0
 
-        # Sample 2% of particles
+        # Filter out dark pixels based on brightness threshold
+        brightness = np.mean(all_colors, axis=1)
+        non_dark_mask = brightness >= self.dark_threshold
+        all_positions = all_positions[non_dark_mask]
+        all_colors = all_colors[non_dark_mask]
+
+        # Sample pixels based on sampling_rate
         total_points = len(all_positions)
-        sample_size = max(1, int(total_points * 0.02))
+        if total_points == 0:
+            return np.array([]).reshape(0, 3).astype(np.float32), np.array([]).reshape(0, 3)
+
+        sample_size = max(1, int(total_points * self.sampling_rate))
         sample_indices = np.random.choice(total_points, size=sample_size, replace=False)
 
-        self.base_positions = all_positions[sample_indices].astype(np.float32)
-        self.colors = all_colors[sample_indices]
+        positions = all_positions[sample_indices].astype(np.float32)
+        colors = all_colors[sample_indices]
 
-        # Add random Z spread
-        self.base_positions[:, 2] = np.random.uniform(-5, 5, size=len(self.base_positions))
+        # Add random jitter within this slice
+        positions[:, 2] += np.random.uniform(-self.jitter, self.jitter, size=len(positions))
+
+        return positions, colors
+
+    def load_and_create_point_cloud(self):
+        """Load all images and create combined point cloud"""
+        image_files = self.load_images_from_folder()
+
+        all_positions_list = []
+        all_colors_list = []
+
+        # Spacing between image slices
+        z_spacing = 15
+
+        for i, image_path in enumerate(image_files):
+            z_offset = i * z_spacing
+            positions, colors = self.process_image_to_points(image_path, z_offset)
+            all_positions_list.append(positions)
+            all_colors_list.append(colors)
+
+        # Combine all point clouds
+        self.base_positions = np.vstack(all_positions_list).astype(np.float32)
+        self.colors = np.vstack(all_colors_list)
+
+        # Apply brightness adjustment
+        self.colors = np.clip(self.colors * self.brightness, 0, 1)
 
         # Current positions start at base
         self.positions = self.base_positions.copy()
@@ -113,20 +176,67 @@ class PointCloudAudioVisualizer:
         self.ax.set_zticks([])
         self.ax.grid(False)
 
-        # Set fixed view angle (looking down at XY plane)
-        self.ax.view_init(elev=90, azim=0)
+        # Set view angle to see 3D depth
+        self.ax.view_init(elev=self.rotation_elev, azim=self.rotation_azim)
 
-        # Set limits to fill frame with image
+        # Set limits to show all data
         x_range = self.base_positions[:, 0].max() - self.base_positions[:, 0].min()
         y_range = self.base_positions[:, 1].max() - self.base_positions[:, 1].min()
+        z_range = self.base_positions[:, 2].max() - self.base_positions[:, 2].min()
 
         mid_x = (self.base_positions[:, 0].max() + self.base_positions[:, 0].min()) * 0.5
         mid_y = (self.base_positions[:, 1].max() + self.base_positions[:, 1].min()) * 0.5
-        mid_z = 0
+        mid_z = (self.base_positions[:, 2].max() + self.base_positions[:, 2].min()) * 0.5
 
         self.ax.set_xlim(mid_x - x_range/2.1, mid_x + x_range/2.1)
         self.ax.set_ylim(mid_y - y_range/2.1, mid_y + y_range/2.1)
-        self.ax.set_zlim(-100, 100)
+        self.ax.set_zlim(mid_z - z_range/2, mid_z + z_range/2)
+
+        # Setup manual rotation if rotation speed is 0
+        if self.rotation_speed == 0:
+            self.fig.canvas.mpl_connect('button_press_event', self.on_mouse_press)
+            self.fig.canvas.mpl_connect('button_release_event', self.on_mouse_release)
+            self.fig.canvas.mpl_connect('motion_notify_event', self.on_mouse_motion)
+            self.fig.canvas.mpl_connect('key_press_event', self.on_key_press)
+
+    def on_mouse_press(self, event):
+        """Handle mouse button press"""
+        if event.inaxes == self.ax:
+            self.mouse_down = True
+            self.last_mouse_pos = (event.xdata, event.ydata)
+
+    def on_mouse_release(self, event):
+        """Handle mouse button release"""
+        self.mouse_down = False
+        self.last_mouse_pos = None
+
+    def on_mouse_motion(self, event):
+        """Handle mouse motion for rotation"""
+        if self.mouse_down and self.last_mouse_pos is not None and event.inaxes == self.ax:
+            dx = event.xdata - self.last_mouse_pos[0] if event.xdata is not None else 0
+            dy = event.ydata - self.last_mouse_pos[1] if event.ydata is not None else 0
+
+            # Update rotation based on mouse movement
+            self.rotation_azim += dx * 5
+            self.rotation_elev = np.clip(self.rotation_elev + dy * 5, -90, 90)
+
+            self.ax.view_init(elev=self.rotation_elev, azim=self.rotation_azim)
+            self.last_mouse_pos = (event.xdata, event.ydata)
+
+    def on_key_press(self, event):
+        """Handle keyboard input for rotation"""
+        if event.key == 'left':
+            self.rotation_azim -= 5
+            self.ax.view_init(elev=self.rotation_elev, azim=self.rotation_azim)
+        elif event.key == 'right':
+            self.rotation_azim += 5
+            self.ax.view_init(elev=self.rotation_elev, azim=self.rotation_azim)
+        elif event.key == 'up':
+            self.rotation_elev = np.clip(self.rotation_elev + 5, -90, 90)
+            self.ax.view_init(elev=self.rotation_elev, azim=self.rotation_azim)
+        elif event.key == 'down':
+            self.rotation_elev = np.clip(self.rotation_elev - 5, -90, 90)
+            self.ax.view_init(elev=self.rotation_elev, azim=self.rotation_azim)
 
     def update_animation(self, frame):
         """Update animation based on audio volume"""
@@ -144,16 +254,19 @@ class PointCloudAudioVisualizer:
         # Update positions: base + direction * expansion
         positions = self.base_positions + unit_directions * expansion_factor
 
-        # Apply slow rotation around Y axis
-        angle = frame * 0.01  # Slow rotation speed
-        cos_a = np.cos(angle)
-        sin_a = np.sin(angle)
+        # Apply slow rotation around Y axis if rotation_speed > 0
+        if self.rotation_speed > 0:
+            angle = frame * self.rotation_speed
+            cos_a = np.cos(angle)
+            sin_a = np.sin(angle)
 
-        rotated_positions = positions.copy()
-        rotated_positions[:, 0] = positions[:, 0] * cos_a - positions[:, 2] * sin_a
-        rotated_positions[:, 2] = positions[:, 0] * sin_a + positions[:, 2] * cos_a
+            rotated_positions = positions.copy()
+            rotated_positions[:, 0] = positions[:, 0] * cos_a - positions[:, 2] * sin_a
+            rotated_positions[:, 2] = positions[:, 0] * sin_a + positions[:, 2] * cos_a
 
-        self.positions = rotated_positions
+            self.positions = rotated_positions
+        else:
+            self.positions = positions
 
         # Update scatter plot with new positions
         self.scatter._offsets3d = (
@@ -190,17 +303,63 @@ class PointCloudAudioVisualizer:
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: python main.py <image_path>")
-        print("Example: python main.py image.png")
+        print("Usage: python main.py <folder_path> [options]")
+        print("Example: python main.py ./xray_slices/")
+        print("\nOptions:")
+        print("  --sensitivity FLOAT    Audio sensitivity (default: 5)")
+        print("  --jitter FLOAT         Initial displacement jitter (default: 2.0)")
+        print("  --rotation FLOAT       Rotation speed (default: 0.01, set to 0 for manual)")
+        print("  --brightness FLOAT     Brightness multiplier (default: 1.0)")
+        print("  --sampling FLOAT       Sampling rate for pixels (0-1, default: 0.01)")
+        print("  --dark-threshold FLOAT Dark pixel threshold (0-1, default: 0.1)")
         sys.exit(1)
 
-    image_path = sys.argv[1]
+    folder_path = sys.argv[1]
+
+    # Parse optional parameters
+    sensitivity = 5
+    jitter = 2.0
+    rotation_speed = 0.01
+    brightness = 1.0
+    sampling_rate = 0.01
+    dark_threshold = 0.1
+
+    i = 2
+    while i < len(sys.argv):
+        if sys.argv[i] == '--sensitivity' and i + 1 < len(sys.argv):
+            sensitivity = float(sys.argv[i + 1])
+            i += 2
+        elif sys.argv[i] == '--jitter' and i + 1 < len(sys.argv):
+            jitter = float(sys.argv[i + 1])
+            i += 2
+        elif sys.argv[i] == '--rotation' and i + 1 < len(sys.argv):
+            rotation_speed = float(sys.argv[i + 1])
+            i += 2
+        elif sys.argv[i] == '--brightness' and i + 1 < len(sys.argv):
+            brightness = float(sys.argv[i + 1])
+            i += 2
+        elif sys.argv[i] == '--sampling' and i + 1 < len(sys.argv):
+            sampling_rate = float(sys.argv[i + 1])
+            i += 2
+        elif sys.argv[i] == '--dark-threshold' and i + 1 < len(sys.argv):
+            dark_threshold = float(sys.argv[i + 1])
+            i += 2
+        else:
+            i += 1
 
     try:
-        visualizer = PointCloudAudioVisualizer(image_path, sensitivity=30)
+        visualizer = PointCloudAudioVisualizer(
+            folder_path,
+            sensitivity=sensitivity,
+            jitter=jitter,
+            rotation_speed=rotation_speed,
+            brightness=brightness,
+            sampling_rate=sampling_rate,
+            dark_threshold=dark_threshold
+        )
         visualizer.run()
-    except FileNotFoundError:
-        print(f"Error: Image file not found: {image_path}")
+    except ValueError as e:
+        print(f"Error: {e}")
         sys.exit(1)
     except Exception as e:
         print(f"Error: {e}")
