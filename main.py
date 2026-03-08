@@ -1,15 +1,14 @@
 import sys
 import os
 import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.animation import FuncAnimation
-from mpl_toolkits.mplot3d import Axes3D
+from vispy import scene, app
+from vispy.color import Color
 from PIL import Image
 import sounddevice as sd
 
 
 class PointCloudAudioVisualizer:
-    def __init__(self, folder_path, sensitivity=100, jitter=2.0, rotation_speed=0.01, brightness=1.0, sampling_rate=0.01, dark_threshold=0.1):
+    def __init__(self, folder_path, sensitivity=100, jitter=2.0, rotation_speed=0.01, brightness=1.0, sampling_rate=0.01, dark_threshold=0.1, particle_size=2.0):
         self.folder_path = folder_path
         self.sensitivity = sensitivity
         self.jitter = jitter
@@ -17,6 +16,7 @@ class PointCloudAudioVisualizer:
         self.brightness = brightness
         self.sampling_rate = sampling_rate
         self.dark_threshold = dark_threshold
+        self.particle_size = particle_size
 
         # Load images and create point cloud
         self.load_and_create_point_cloud()
@@ -31,6 +31,9 @@ class PointCloudAudioVisualizer:
         self.last_mouse_pos = None
         self.rotation_elev = 20
         self.rotation_azim = 45
+
+        # Animation frame counter
+        self._animation_frame = 0
 
         # Setup visualization
         self.setup_visualization()
@@ -155,38 +158,36 @@ class PointCloudAudioVisualizer:
         self.audio_stream.start()
 
     def setup_visualization(self):
-        """Setup matplotlib 3D visualization"""
-        self.fig = plt.figure(figsize=(12, 9))
-        self.fig.patch.set_facecolor('black')
-        self.ax = self.fig.add_subplot(111, projection='3d')
-        self.ax.set_facecolor('black')
+        """Setup Vispy GPU-accelerated 3D visualization"""
+        # Create canvas with black background
+        self.canvas = scene.SceneCanvas(keys='interactive', show=False, bgcolor='black')
+        self.canvas.size = (1200, 900)
 
-        # Create scatter plot with small point size
-        self.scatter = self.ax.scatter(
-            self.positions[:, 0],
-            self.positions[:, 1],
-            self.positions[:, 2],
-            c=self.colors,
-            s=0.5,
-            marker='.'
+        # Create 3D view
+        self.view = self.canvas.central_widget.add_view()
+        self.view.camera = scene.TurntableCamera(
+            elevation=self.rotation_elev,
+            azimuth=self.rotation_azim,
+            distance=500
         )
 
-        # Remove all axis visualization
-        self.ax.xaxis.pane.fill = False
-        self.ax.yaxis.pane.fill = False
-        self.ax.zaxis.pane.fill = False
-        self.ax.xaxis.pane.set_edgecolor('none')
-        self.ax.yaxis.pane.set_edgecolor('none')
-        self.ax.zaxis.pane.set_edgecolor('none')
-        self.ax.set_xticks([])
-        self.ax.set_yticks([])
-        self.ax.set_zticks([])
-        self.ax.grid(False)
+        # Add Markers visual for point cloud
+        # Convert colors to RGBA (add alpha channel)
+        colors_rgba = np.column_stack([
+            self.colors,
+            np.ones(len(self.colors))
+        ])
 
-        # Set view angle to see 3D depth
-        self.ax.view_init(elev=self.rotation_elev, azim=self.rotation_azim)
+        self.scatter = scene.visuals.Markers()
+        self.scatter.set_data(
+            pos=self.positions,
+            size=self.particle_size,
+            face_color=colors_rgba,
+            edge_color=None
+        )
+        self.view.add(self.scatter)
 
-        # Set limits to show all data
+        # Set camera limits based on point cloud extent
         x_range = self.base_positions[:, 0].max() - self.base_positions[:, 0].min()
         y_range = self.base_positions[:, 1].max() - self.base_positions[:, 1].min()
         z_range = self.base_positions[:, 2].max() - self.base_positions[:, 2].min()
@@ -195,22 +196,21 @@ class PointCloudAudioVisualizer:
         mid_y = (self.base_positions[:, 1].max() + self.base_positions[:, 1].min()) * 0.5
         mid_z = (self.base_positions[:, 2].max() + self.base_positions[:, 2].min()) * 0.5
 
-        self.ax.set_xlim(mid_x - x_range/2.1, mid_x + x_range/2.1)
-        self.ax.set_ylim(mid_y - y_range/2.1, mid_y + y_range/2.1)
-        self.ax.set_zlim(mid_z - z_range/2, mid_z + z_range/2)
+        # Center camera at data center
+        self.view.camera.center = (mid_x, mid_y, mid_z)
 
         # Setup manual rotation if rotation speed is 0
         if self.rotation_speed == 0:
-            self.fig.canvas.mpl_connect('button_press_event', self.on_mouse_press)
-            self.fig.canvas.mpl_connect('button_release_event', self.on_mouse_release)
-            self.fig.canvas.mpl_connect('motion_notify_event', self.on_mouse_motion)
-            self.fig.canvas.mpl_connect('key_press_event', self.on_key_press)
+            self.canvas.events.mouse_press.connect(self.on_mouse_press)
+            self.canvas.events.mouse_release.connect(self.on_mouse_release)
+            self.canvas.events.mouse_move.connect(self.on_mouse_motion)
+            self.canvas.events.key_press.connect(self.on_key_press)
 
     def on_mouse_press(self, event):
         """Handle mouse button press"""
-        if event.inaxes == self.ax:
+        if event.button == 1:  # Left mouse button
             self.mouse_down = True
-            self.last_mouse_pos = (event.xdata, event.ydata)
+            self.last_mouse_pos = event.pos.copy()
 
     def on_mouse_release(self, event):
         """Handle mouse button release"""
@@ -219,33 +219,36 @@ class PointCloudAudioVisualizer:
 
     def on_mouse_motion(self, event):
         """Handle mouse motion for rotation"""
-        if self.mouse_down and self.last_mouse_pos is not None and event.inaxes == self.ax:
-            dx = event.xdata - self.last_mouse_pos[0] if event.xdata is not None else 0
-            dy = event.ydata - self.last_mouse_pos[1] if event.ydata is not None else 0
+        if self.mouse_down and self.last_mouse_pos is not None:
+            current_pos = event.pos
+            dx = current_pos[0] - self.last_mouse_pos[0]
+            dy = current_pos[1] - self.last_mouse_pos[1]
 
             # Update rotation based on mouse movement
-            self.rotation_azim += dx * 5
-            self.rotation_elev = np.clip(self.rotation_elev + dy * 5, -90, 90)
+            self.rotation_azim += dx * 0.5
+            self.rotation_elev = np.clip(self.rotation_elev + dy * 0.5, -90, 90)
 
-            self.ax.view_init(elev=self.rotation_elev, azim=self.rotation_azim)
-            self.last_mouse_pos = (event.xdata, event.ydata)
+            # Update camera
+            self.view.camera.elevation = self.rotation_elev
+            self.view.camera.azimuth = self.rotation_azim
+            self.last_mouse_pos = current_pos.copy()
 
     def on_key_press(self, event):
         """Handle keyboard input for rotation"""
-        if event.key == 'left':
+        if event.key == 'Left':
             self.rotation_azim -= 5
-            self.ax.view_init(elev=self.rotation_elev, azim=self.rotation_azim)
-        elif event.key == 'right':
+            self.view.camera.azimuth = self.rotation_azim
+        elif event.key == 'Right':
             self.rotation_azim += 5
-            self.ax.view_init(elev=self.rotation_elev, azim=self.rotation_azim)
-        elif event.key == 'up':
+            self.view.camera.azimuth = self.rotation_azim
+        elif event.key == 'Up':
             self.rotation_elev = np.clip(self.rotation_elev + 5, -90, 90)
-            self.ax.view_init(elev=self.rotation_elev, azim=self.rotation_azim)
-        elif event.key == 'down':
+            self.view.camera.elevation = self.rotation_elev
+        elif event.key == 'Down':
             self.rotation_elev = np.clip(self.rotation_elev - 5, -90, 90)
-            self.ax.view_init(elev=self.rotation_elev, azim=self.rotation_azim)
+            self.view.camera.elevation = self.rotation_elev
 
-    def update_animation(self, frame):
+    def update_animation(self):
         """Update animation based on audio volume"""
         # Calculate expansion factor from current volume
         expansion_factor = self.current_volume * self.sensitivity
@@ -279,7 +282,8 @@ class PointCloudAudioVisualizer:
 
         # Apply slow rotation around Y axis if rotation_speed > 0
         if self.rotation_speed > 0:
-            angle = frame * self.rotation_speed
+            self._animation_frame += 1
+            angle = self._animation_frame * self.rotation_speed
             cos_a = np.cos(angle)
             sin_a = np.sin(angle)
 
@@ -291,33 +295,32 @@ class PointCloudAudioVisualizer:
         else:
             self.positions = positions
 
+        # Convert colors to RGBA for Vispy
+        colors_rgba = np.column_stack([
+            self.colors,
+            np.ones(len(self.colors))
+        ])
+
         # Update scatter plot with new positions and colors
-        self.scatter._offsets3d = (
-            self.positions[:, 0],
-            self.positions[:, 1],
-            self.positions[:, 2]
+        self.scatter.set_data(
+            pos=self.positions,
+            size=self.particle_size,
+            face_color=colors_rgba
         )
-        self.scatter.set_color(self.colors)
-
-        # Force canvas redraw
-        self.fig.canvas.draw_idle()
-
-        return []
 
     def run(self):
         """Run the visualizer"""
         # Start audio capture
         self.start_audio_capture()
 
-        # Setup animation
-        ani = FuncAnimation(
-            self.fig,
-            self.update_animation,
-            interval=50,  # 20 FPS
-            blit=False
-        )
+        # Setup animation timer
+        timer = app.Timer(interval=0.05)  # 50ms = 20 FPS
+        timer.connect(lambda event: self.update_animation())
+        timer.start()
 
-        plt.show()
+        # Show canvas and start event loop
+        self.canvas.show()
+        app.run()
 
         # Cleanup
         if self.audio_stream:
@@ -336,6 +339,7 @@ def main():
         print("  --brightness FLOAT     Brightness multiplier (default: 1.0)")
         print("  --sampling FLOAT       Sampling rate for pixels (0-1, default: 0.01)")
         print("  --dark-threshold FLOAT Dark pixel threshold (0-1, default: 0.1)")
+        print("  --particle-size FLOAT  Particle size in pixels (default: 2.0)")
         sys.exit(1)
 
     folder_path = sys.argv[1]
@@ -347,6 +351,7 @@ def main():
     brightness = 1.0
     sampling_rate = 0.01
     dark_threshold = 0.1
+    particle_size = 2.0
 
     i = 2
     while i < len(sys.argv):
@@ -368,6 +373,9 @@ def main():
         elif sys.argv[i] == '--dark-threshold' and i + 1 < len(sys.argv):
             dark_threshold = float(sys.argv[i + 1])
             i += 2
+        elif sys.argv[i] == '--particle-size' and i + 1 < len(sys.argv):
+            particle_size = float(sys.argv[i + 1])
+            i += 2
         else:
             i += 1
 
@@ -379,7 +387,8 @@ def main():
             rotation_speed=rotation_speed,
             brightness=brightness,
             sampling_rate=sampling_rate,
-            dark_threshold=dark_threshold
+            dark_threshold=dark_threshold,
+            particle_size=particle_size
         )
         visualizer.run()
     except ValueError as e:
