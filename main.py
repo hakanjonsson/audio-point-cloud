@@ -8,7 +8,7 @@ import sounddevice as sd
 
 
 class PointCloudAudioVisualizer:
-    def __init__(self, folder_path, sensitivity=100, jitter=2.0, rotation_speed=0.01, brightness=1.0, sampling_rate=0.01, dark_threshold=0.1, particle_size=2.0):
+    def __init__(self, folder_path, sensitivity=100, jitter=2.0, rotation_speed=0.01, brightness=1.0, sampling_rate=0.01, dark_threshold=0.1, particle_size=2.0, exposure=1.0):
         self.folder_path = folder_path
         self.sensitivity = sensitivity
         self.jitter = jitter
@@ -17,6 +17,7 @@ class PointCloudAudioVisualizer:
         self.sampling_rate = sampling_rate
         self.dark_threshold = dark_threshold
         self.particle_size = particle_size
+        self.exposure = exposure
 
         # Load images and create point cloud
         self.load_and_create_point_cloud()
@@ -172,9 +173,12 @@ class PointCloudAudioVisualizer:
         )
 
         # Add Markers visual for point cloud
+        # Apply exposure and tone mapping
+        exposed_colors = self.colors * self.exposure
+        tone_mapped = exposed_colors / (1.0 + exposed_colors)
         # Convert colors to RGBA (add alpha channel)
         colors_rgba = np.column_stack([
-            self.colors,
+            np.clip(tone_mapped, 0, 1),
             np.ones(len(self.colors))
         ])
 
@@ -295,9 +299,14 @@ class PointCloudAudioVisualizer:
         else:
             self.positions = positions
 
+        # Apply exposure and tone mapping for HDR effect
+        exposed_colors = self.colors * self.exposure
+        # Reinhard tone mapping: compresses values > 1 smoothly
+        tone_mapped = exposed_colors / (1.0 + exposed_colors)
+
         # Convert colors to RGBA for Vispy
         colors_rgba = np.column_stack([
-            self.colors,
+            np.clip(tone_mapped, 0, 1),
             np.ones(len(self.colors))
         ])
 
@@ -340,6 +349,7 @@ def main():
         print("  --sampling FLOAT       Sampling rate for pixels (0-1, default: 0.01)")
         print("  --dark-threshold FLOAT Dark pixel threshold (0-1, default: 0.1)")
         print("  --particle-size FLOAT  Particle size in pixels (default: 2.0)")
+        print("  --exposure FLOAT       HDR exposure (default: 1.0, higher = brighter)")
         sys.exit(1)
 
     folder_path = sys.argv[1]
@@ -352,6 +362,7 @@ def main():
     sampling_rate = 0.01
     dark_threshold = 0.1
     particle_size = 2.0
+    exposure = 1.0
 
     i = 2
     while i < len(sys.argv):
@@ -376,6 +387,9 @@ def main():
         elif sys.argv[i] == '--particle-size' and i + 1 < len(sys.argv):
             particle_size = float(sys.argv[i + 1])
             i += 2
+        elif sys.argv[i] == '--exposure' and i + 1 < len(sys.argv):
+            exposure = float(sys.argv[i + 1])
+            i += 2
         else:
             i += 1
 
@@ -388,7 +402,8 @@ def main():
             brightness=brightness,
             sampling_rate=sampling_rate,
             dark_threshold=dark_threshold,
-            particle_size=particle_size
+            particle_size=particle_size,
+            exposure=exposure
         )
         visualizer.run()
     except ValueError as e:
